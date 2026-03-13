@@ -39,7 +39,13 @@ pub fn build(b: *std.Build) !void {
 
         var lines = std.mem.splitScalar(u8, result.stderr, '\n');
         while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, " /usr/")) {
+            // Accept any indented absolute path (the GCC stderr output
+            // indents include search paths with a leading space).
+            // Previously this filtered on " /usr/" which excluded
+            // non-FHS environments like Nix where paths are under
+            // /nix/store/.
+            const trimmed = std.mem.trimLeft(u8, line, " ");
+            if (trimmed.len > 0 and trimmed[0] == '/' and line.len > trimmed.len) {
                 try linux_isystem.append(
                     b.allocator,
                     b.dupe(std.mem.trim(u8, line, &std.ascii.whitespace)),
@@ -55,6 +61,36 @@ pub fn build(b: *std.Build) !void {
             }
             try cpp_flags.append(b.allocator, b.fmt("-isystem{s}", .{isystem_path}));
         }
+
+        // On Nix, Qt/KDE include paths are provided via NIX_CFLAGS_COMPILE
+        // as -isystem entries (e.g. -isystem /nix/store/...-qtbase/include).
+        // Parse these and add them to qt_include_path so that the Qt module
+        // subdirectory scan below can find headers like QtCore/, KCoreAddons/, etc.
+        if (std.process.getEnvVarOwned(b.allocator, "NIX_CFLAGS_COMPILE")) |nix_cflags| {
+            var it = std.mem.tokenizeScalar(u8, nix_cflags, ' ');
+            while (it.next()) |token| {
+                if (std.mem.eql(u8, token, "-isystem")) {
+                    if (it.next()) |inc_path| {
+                        // Add the path itself (e.g. .../qtbase/include)
+                        std.fs.cwd().access(inc_path, .{}) catch continue;
+                        try qt_include_path.append(b.allocator, b.dupe(inc_path));
+
+                        // Also scan one level of subdirectories.
+                        // On Nix, KF6 packages provide paths like
+                        //   .../kcoreaddons-dev/include/KF6/KCoreAddons
+                        // but the -isystem entry points to .../include/KF6/KCoreAddons.
+                        // We need the *parent* (.../include/KF6) so the module scan
+                        // can find KCoreAddons/ as a subdirectory.
+                        // Check for known intermediate dirs (KF6).
+                        if (std.mem.endsWith(u8, inc_path, "/include")) {
+                            const kf6_path = b.fmt("{s}/KF6", .{inc_path});
+                            std.fs.cwd().access(kf6_path, .{}) catch continue;
+                            try qt_include_path.append(b.allocator, b.dupe(kf6_path));
+                        }
+                    }
+                }
+            }
+        } else |_| {}
     }
 
     var dir = try b.build_root.handle.openDir("src", .{ .iterate = true });
